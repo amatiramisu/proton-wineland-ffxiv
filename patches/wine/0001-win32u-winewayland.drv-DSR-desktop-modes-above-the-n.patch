@@ -17,16 +17,16 @@ play. Setting changes retire the Vulkan swapchain through its normal
 rebuild path. Physical mode queries use Wine display data on every desktop.
 ---
  dlls/win32u/sysparams.c | 160
- dlls/win32u/vulkan.c | 1115
+ dlls/win32u/vulkan.c | 1114
  dlls/win32u/win32u_private.h | 1
- include/wine/vulkan_driver.h | 3
+ include/wine/vulkan_driver.h | 2
  include/wine/dsr_control.h | 67
  include/Makefile.in | 1
  dlls/winewayland.drv/wayland_pointer.c | 8
- 7 files changed, 1333 insertions(+), 22 deletions(-)
+ 7 files changed, 1331 insertions(+), 22 deletions(-)
 
 diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
-index 43d15857c99..e7381542689 100644
+index 7361471042b..20374c21b10 100644
 --- a/dlls/win32u/sysparams.c
 +++ b/dlls/win32u/sysparams.c
 @@ -26,6 +26,7 @@
@@ -297,7 +297,7 @@ index 43d15857c99..e7381542689 100644
      {
      case SPI_GETBEEP:
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index 2c89ae31dbc..76ff77839c5 100644
+index 6cc06857452..04f1b74de9e 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -27,6 +27,8 @@
@@ -307,9 +307,9 @@ index 2c89ae31dbc..76ff77839c5 100644
 +#include <stdio.h>
 +#include <fcntl.h>
  #include <dlfcn.h>
+ #include <fcntl.h>
  #include <pthread.h>
- #include <time.h>
-@@ -48,6 +50,7 @@
+@@ -50,6 +52,7 @@
  #include "win32u_private.h"
  #include "ntuser_private.h"
  #include "wine/hwnd_dmabuf.h"
@@ -317,7 +317,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  
  #include "fshack_color_spv.h"
  #include "fsr_spv.h"
-@@ -206,6 +209,7 @@ struct surface
+@@ -208,6 +211,7 @@ struct surface
      struct vulkan_surface obj;
      struct client_surface *client;
      struct swapchain *swapchain;
@@ -325,7 +325,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      HWND hwnd;
      pthread_mutex_t host_lock;
      /* Fullscreen state callbacks use this lock, never host_lock. */
-@@ -259,6 +263,11 @@ struct fs_hack_upscaler
+@@ -263,6 +267,11 @@ struct fs_hack_upscaler
      enum fs_hack_color_mode color_mode;
      BOOL is_blit, is_fsr, is_nis;
      BOOL linear_filter;
@@ -337,7 +337,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      union {
          struct {
          } blit;
-@@ -285,6 +294,182 @@ static BOOL fs_hack_is_integer(void)
+@@ -289,6 +298,182 @@ static BOOL fs_hack_is_integer(void)
      return is_int;
  }
  
@@ -520,14 +520,14 @@ index 2c89ae31dbc..76ff77839c5 100644
  struct fs_hack_image
  {
      uint32_t cmd_queue_idx;
-@@ -295,8 +480,37 @@ struct fs_hack_image
+@@ -299,8 +484,37 @@ struct fs_hack_image
      VkSemaphore blit_finished;
      VkImageView user_view, swapchain_view, fsr_view;
      VkDescriptorSet descriptor_set, fsr_set;
 +    VkImageView dldsr_view;
 +    uint32_t dldsr_texture, dldsr_sampler, dldsr_surface;
- };
- 
++};
++
 +struct fs_hack_dldsr
 +{
 +    VkCuModuleNVX module;
@@ -549,8 +549,8 @@ index 2c89ae31dbc..76ff77839c5 100644
 +    uint32_t format_flag;
 +    uint64_t weights;
 +    uint32_t sampler, padding;
-+};
-+
+ };
+ 
 +C_ASSERT(sizeof(struct fs_hack_dldsr_params) == 40);
 +C_ASSERT(offsetof(struct fs_hack_dldsr_params, weights) == 24);
 +C_ASSERT(offsetof(struct fs_hack_dldsr_params, sampler) == 32);
@@ -558,7 +558,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  struct fs_comp_pipeline
  {
      VkPipelineLayout pipeline_layout;
-@@ -487,6 +701,10 @@ struct swapchain
+@@ -510,6 +724,10 @@ struct swapchain
      VkDescriptorSetLayout descriptor_set_layout;
      VkFormat format;
      struct fs_hack_upscaler upscaler;
@@ -569,7 +569,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  
      struct fs_comp_pipeline blit_pipeline;
      struct fs_comp_pipeline fsr_easu_pipeline;
-@@ -499,6 +717,45 @@ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
+@@ -522,6 +740,45 @@ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
      return CONTAINING_RECORD( obj, struct swapchain, obj );
  }
  
@@ -615,7 +615,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  static BOOL managed_color_space_from_vulkan( VkColorSpaceKHR color_space, unsigned int *wire_color_space )
  {
      switch (color_space)
-@@ -562,6 +819,8 @@ static BOOL swapchain_is_out_of_date( struct swapchain *swapchain )
+@@ -585,6 +842,8 @@ static BOOL swapchain_is_out_of_date( struct swapchain *swapchain )
  {
      LONG generation;
  
@@ -624,17 +624,8 @@ index 2c89ae31dbc..76ff77839c5 100644
      generation = ReadAcquire( &swapchain->surface->client->presentation_generation );
      if (swapchain->presentation_generation != generation || ReadAcquire( &swapchain->cloak_invalidated )) return TRUE;
  
-@@ -1220,6 +1479,8 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
-     pthread_key_create(&instance->obj.transient_object_handle, free);
- 
-     if ((res = convert_instance_create_info( &pool, create_info, instance ))) goto failed;
-+    instance->obj.api_version = create_info->pApplicationInfo && create_info->pApplicationInfo->apiVersion ?
-+                                create_info->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
-     driver_layer_count = create_info->enabledLayerCount;
-     callback_info = pop_next_struct( (VkBaseOutStructure **)&create_info->pNext,
-                                      VK_STRUCTURE_TYPE_CREATE_INFO_WINE_INSTANCE_CALLBACK );
-@@ -1324,6 +1585,98 @@ static void parse_device_extensions( struct vulkan_device_extensions *extensions
-     if (next > str) add_device_extension( str, next - str, extensions );
+@@ -1407,6 +1666,99 @@ static void enable_managed_device_extensions( struct vulkan_physical_device *phy
+     }
  }
  
 +/* The asset directory opts this device into DL-DSR. Keep the ordinary DSR path
@@ -667,7 +658,8 @@ index 2c89ae31dbc..76ff77839c5 100644
 +    BOOL cuda_properties_supported = FALSE;
 +    VkResult res;
 +
-+    if (sizeof(void *) != 8 || !path || !*path || instance->api_version < VK_API_VERSION_1_1 ||
++    if (sizeof(void *) != 8 || !path || !*path ||
++        CONTAINING_RECORD( instance, struct instance, obj )->api_version < VK_API_VERSION_1_1 ||
 +        !device->extensions.has_VK_KHR_swapchain ||
 +        !physical_device->extensions.has_VK_NVX_binary_import ||
 +        !physical_device->extensions.has_VK_NVX_image_view_handle ||
@@ -732,16 +724,16 @@ index 2c89ae31dbc..76ff77839c5 100644
  static VkResult convert_device_create_info( struct vulkan_physical_device *physical_device, VkDeviceCreateInfo *info,
                                              struct mempool *pool, struct vulkan_device *device )
  {
-@@ -1411,6 +1764,8 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
-         }
-     }
+@@ -1467,6 +1819,8 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
+ 
+     enable_managed_device_extensions( physical_device, &device->extensions );
  
 +    fs_hack_enable_dldsr( physical_device, info, pool, device );
 +
      if (!(extensions = mem_alloc( pool, sizeof(device->extensions) * 8 * sizeof(*extensions) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
  #define USE_VK_EXT(x) if (device->extensions.has_ ## x) extensions[count++] = #x;
      ALL_VK_DEVICE_EXTS
-@@ -2313,6 +2668,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
+@@ -2369,6 +2723,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
          free( surface );
          return VK_ERROR_OUT_OF_HOST_MEMORY;
      }
@@ -749,7 +741,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      list_add_tail( &surface->host_surfaces, &surface->active_host->entry );
      add_window_client_surface( surface->hwnd, surface->client );
  
-@@ -2348,6 +2704,7 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
+@@ -2404,6 +2759,7 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
      client_surface_release( surface->client );
  
      instance->p_remove_object( instance, &surface->obj.obj );
@@ -757,7 +749,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  
      pthread_mutex_destroy( &surface->fullscreen_lock );
      pthread_mutex_destroy( &surface->host_lock );
-@@ -2983,6 +3340,366 @@ out:
+@@ -3039,6 +3395,366 @@ out:
      return res;
  }
  
@@ -1124,7 +1116,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  static VkResult create_descriptor_set( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
  {
      VkDescriptorImageInfo userDescriptorImageInfo = {0}, realDescriptorImageInfo = {0};
-@@ -3106,6 +3823,215 @@ static BOOL fs_hack_format_supports( struct vulkan_physical_device *physical_dev
+@@ -3162,6 +3878,215 @@ static BOOL fs_hack_format_supports( struct vulkan_physical_device *physical_dev
      return (props.optimalTilingFeatures & features) == features;
  }
  
@@ -1340,7 +1332,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  static VkResult init_compute_state( struct vulkan_device *device, struct swapchain *swapchain )
  {
      VkResult res;
-@@ -3123,6 +4049,12 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
+@@ -3179,6 +4104,12 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
      uint32_t i;
      uint32_t fsr_memory_type = -1;
  
@@ -1353,7 +1345,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
      samplerInfo.magFilter = samplerInfo.minFilter =
          (swapchain->upscaler.is_fsr ||
-@@ -3137,10 +4069,11 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
+@@ -3193,10 +4124,11 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
      samplerInfo.anisotropyEnable = VK_FALSE;
      samplerInfo.maxAnisotropy = 1;
      samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
@@ -1367,7 +1359,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      samplerInfo.mipLodBias = 0.0f;
      samplerInfo.minLod = 0.0f;
      samplerInfo.maxLod = 0.0f;
-@@ -3197,7 +4130,10 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
+@@ -3253,7 +4185,10 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
          goto fail;
      }
  
@@ -1379,7 +1371,7 @@ index 2c89ae31dbc..76ff77839c5 100644
          res = create_pipeline( device, swapchain, blit_comp_spv, sizeof(blit_comp_spv),
                                 4 * sizeof(float), &swapchain->blit_pipeline );
      else
-@@ -3396,6 +4332,7 @@ fail:
+@@ -3452,6 +4387,7 @@ fail:
  static void destroy_fs_hack_image( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
  {
      device->p_vkDestroyImageView( device->host.device, hack->user_view, NULL );
@@ -1387,7 +1379,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      device->p_vkDestroyImageView(device->host.device, hack->swapchain_view, NULL);
      device->p_vkDestroyImageView(device->host.device, hack->fsr_view, NULL);
      device->p_vkDestroyImage( device->host.device, hack->user_image, NULL );
-@@ -3430,10 +4367,15 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3486,10 +4422,15 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
          return res;
      }
  
@@ -1404,7 +1396,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  
      if ((res = device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &count, real_images )))
      {
-@@ -3447,6 +4389,9 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3503,6 +4444,9 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
          struct fs_hack_image *hack = &swapchain->fs_hack_images[i];
  
          hack->swapchain_image = real_images[i];
@@ -1414,7 +1406,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  
          semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
          if ((res = device->p_vkCreateSemaphore( device->host.device, &semaphoreInfo, NULL, &hack->blit_finished )))
-@@ -3473,7 +4418,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3529,7 +4473,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
  
          if (createinfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
              imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -1423,7 +1415,7 @@ index 2c89ae31dbc..76ff77839c5 100644
              imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
  
          if ((res = device->p_vkCreateImage( device->host.device, &imageInfo, NULL, &hack->user_image )))
-@@ -3488,8 +4433,6 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3544,8 +4488,6 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
          if (offs) userMemTotal += userMemReq.alignment - offs;
  
          userMemTotal += userMemReq.size;
@@ -1432,7 +1424,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      }
  
      /* allocate backing memory */
-@@ -3566,10 +4509,8 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3622,10 +4564,8 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
      return VK_SUCCESS;
  
  fail:
@@ -1444,7 +1436,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      return res;
  }
  
-@@ -3710,8 +4651,20 @@ static BOOL surface_get_fshack_config( struct surface *surface, const VkExtent2D
+@@ -3766,8 +4706,20 @@ static BOOL surface_get_fshack_config( struct surface *surface, const VkExtent2D
      return TRUE;
  }
  
@@ -1465,7 +1457,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      return surface->client->funcs->is_presentation_scaled &&
             surface->client->funcs->is_presentation_scaled( surface->client );
  }
-@@ -5558,6 +6511,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+@@ -5990,6 +6942,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
          goto failed_locked;
      }
  
@@ -1474,7 +1466,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      swapchain->fullscreen_policy = fullscreen_policy;
      swapchain->fullscreen_owner = fullscreen_owner;
      swapchain->color_space = create_info->imageColorSpace;
-@@ -5591,6 +6546,57 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+@@ -6023,6 +6977,57 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
              WARN( "FSR cannot compose an offset fullscreen destination, using the blit scaler\n" );
              swapchain->upscaler.is_fsr = FALSE;
          }
@@ -1532,7 +1524,7 @@ index 2c89ae31dbc..76ff77839c5 100644
          swapchain->upscaler.fsr.lite = lite;
          swapchain->upscaler.fsr.sharpness = sharpness;
          create_info_host.imageExtent = swapchain->host_extents;
-@@ -5815,6 +6821,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+@@ -6250,6 +7255,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
      }
  
      set_window_pixel_format( surface->hwnd, -1, TRUE );
@@ -1540,7 +1532,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  
      *ret = swapchain->obj.client.swapchain;
      return VK_SUCCESS;
-@@ -5860,19 +6867,20 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
+@@ -6295,19 +7301,20 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
  
      if (swapchain->fshack.enabled && !swapchain->managed)
      {
@@ -1563,7 +1555,7 @@ index 2c89ae31dbc..76ff77839c5 100644
          device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
          device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
          device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
-@@ -6586,6 +7594,72 @@ static void init_barrier(VkImageMemoryBarrier *barrier)
+@@ -7021,6 +8028,72 @@ static void init_barrier(VkImageMemoryBarrier *barrier)
      barrier->subresourceRange.layerCount = 1;
  }
  
@@ -1636,7 +1628,7 @@ index 2c89ae31dbc..76ff77839c5 100644
  static VkResult record_compute_cmd( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
  {
      struct fs_hack_color_constants color_constants;
-@@ -6623,7 +7697,14 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
+@@ -7058,7 +8131,14 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
      device->p_vkCmdPipelineBarrier( hack->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      0, 0, NULL, 0, NULL, 2, barriers );
  
@@ -1652,7 +1644,7 @@ index 2c89ae31dbc..76ff77839c5 100644
      {
          constants[0] = swapchain->fshack.dst.left;
          constants[1] = swapchain->fshack.dst.top;
-@@ -7341,7 +8422,8 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -7776,7 +8856,8 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
              replacement.cmd = VK_NULL_HANDLE;
              replacement.cmd_queue_idx = queue_idx;
              if ((res = create_hack_cmd( queue, swapchain, queue_idx, &replacement.cmd )) ||
@@ -1662,7 +1654,7 @@ index 2c89ae31dbc..76ff77839c5 100644
                                                     record_compute_cmd( device, swapchain, &replacement )))
              {
                  if (replacement.cmd)
-@@ -7724,6 +8806,11 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -8159,6 +9240,11 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
          }
      }
  
@@ -1675,10 +1667,10 @@ index 2c89ae31dbc..76ff77839c5 100644
          for (uint32_t i = 0; i < present_info->swapchainCount; i++)
          {
 diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
-index 43306664143..e539280077c 100644
+index 7e87af7031a..f37a3f514cf 100644
 --- a/dlls/win32u/win32u_private.h
 +++ b/dlls/win32u/win32u_private.h
-@@ -223,6 +223,7 @@ struct gpu_info
+@@ -224,6 +224,7 @@ struct gpu_info
  };
  
  extern BOOL get_vulkan_gpus( struct list *gpus );
@@ -1686,27 +1678,37 @@ index 43306664143..e539280077c 100644
  
  extern int d3dkmt_object_get_fd( D3DKMT_HANDLE local );
  extern NTSTATUS d3dkmt_destroy_mutex( D3DKMT_HANDLE local );
-diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
-index 9f786b7c995..9f217698299 100644
---- a/include/wine/vulkan_driver.h
-+++ b/include/wine/vulkan_driver.h
-@@ -159,6 +159,7 @@ struct vulkan_instance
- {
-     VULKAN_OBJECT_HEADER( VkInstance, instance );
-     struct vulkan_instance_extensions extensions;
-+    uint32_t api_version;
- #define USE_VK_FUNC(x) PFN_ ## x p_ ## x;
-     ALL_VK_INSTANCE_FUNCS
- #undef USE_VK_FUNC
-@@ -227,6 +228,8 @@ struct vulkan_device
-     VkQueueFamilyProperties *queue_props;
-     BOOL full_screen_exclusive_enabled;
-     BOOL low_latency_enabled;
-+    BOOL dldsr_enabled;
-+    unsigned int dldsr_sm;
- };
- 
- static inline void vulkan_queue_lock( struct vulkan_queue *queue )
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 0ca7a3ceec8..600ca9c2857 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -1257,6 +1257,14 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
+             return;
+         }
+         scale = surface->window.scale;
++        {
++            /* On a desktop above the monitor (DSR modes) the cursor keeps its size in desktop
++             * pixels, so it shrinks on the monitor with everything else, as with DSR on Windows. */
++            UINT dpi = NtUserGetDpiForWindow(hwnd), raw = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
++            double virt = (dpi >> 16) ? (double)(dpi & 0xffff) / (dpi >> 16) : (dpi & 0xffff);
++            double phys = (raw >> 16) ? (double)(raw & 0xffff) / (raw >> 16) : (raw & 0xffff);
++            if (phys > 0.0 && virt > phys + 0.5) scale *= virt / phys;
++        }
+         if (use_hcursor) surface->hcursor = hcursor;
+         else hcursor = surface->hcursor;
+         use_hcursor = TRUE;
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 9f44d39f527..a00c5d1c0ae 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -966,6 +966,7 @@ SOURCES = \
+ 	wine/condrv.h \
+ 	wine/dcetypes.idl \
+ 	wine/debug.h \
++	wine/dsr_control.h \
+ 	wine/dplaysp.h \
+ 	wine/epm.idl \
+ 	wine/exception.h \
 diff --git a/include/wine/dsr_control.h b/include/wine/dsr_control.h
 new file mode 100644
 index 00000000000..a3fe7670cae
@@ -1780,34 +1782,16 @@ index 00000000000..a3fe7670cae
 +};
 +
 +#endif
-diff --git a/include/Makefile.in b/include/Makefile.in
-index 9f44d39f527..a00c5d1c0ae 100644
---- a/include/Makefile.in
-+++ b/include/Makefile.in
-@@ -966,6 +966,7 @@ SOURCES = \
- 	wine/condrv.h \
- 	wine/dcetypes.idl \
- 	wine/debug.h \
-+	wine/dsr_control.h \
- 	wine/dplaysp.h \
- 	wine/epm.idl \
- 	wine/exception.h \
-diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
-index 3c8b0ff38de..70cec47664e 100644
---- a/dlls/winewayland.drv/wayland_pointer.c
-+++ b/dlls/winewayland.drv/wayland_pointer.c
-@@ -1256,6 +1256,14 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
-             return;
-         }
-         scale = surface->window.scale;
-+        {
-+            /* On a desktop above the monitor (DSR modes) the cursor keeps its size in desktop
-+             * pixels, so it shrinks on the monitor with everything else, as with DSR on Windows. */
-+            UINT dpi = NtUserGetDpiForWindow(hwnd), raw = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
-+            double virt = (dpi >> 16) ? (double)(dpi & 0xffff) / (dpi >> 16) : (dpi & 0xffff);
-+            double phys = (raw >> 16) ? (double)(raw & 0xffff) / (raw >> 16) : (raw & 0xffff);
-+            if (phys > 0.0 && virt > phys + 0.5) scale *= virt / phys;
-+        }
-         if (use_hcursor) surface->hcursor = hcursor;
-         else hcursor = surface->hcursor;
-         use_hcursor = TRUE;
+diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
+index be53c3d54cc..8c32ad7b5f1 100644
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -227,6 +227,8 @@ struct vulkan_device
+     VkQueueFamilyProperties *queue_props;
+     BOOL full_screen_exclusive_enabled;
+     BOOL low_latency_enabled;
++    BOOL dldsr_enabled;
++    unsigned int dldsr_sm;
+ };
+ 
+ static inline void vulkan_queue_lock( struct vulkan_queue *queue )
