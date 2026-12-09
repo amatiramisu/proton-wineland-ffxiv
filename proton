@@ -72,6 +72,23 @@ def file_exists(s, *, follow_symlinks):
     #'lexists' returns True on broken symlinks
     return os.path.lexists(s)
 
+def resolve_path_case(path):
+    """Resolve case differences in an absolute Unix path when the match is unambiguous."""
+    if not path.startswith("/") or os.path.lexists(path):
+        return path
+    resolved = "/"
+    for name in filter(None, path.split("/")):
+        if not os.path.lexists(os.path.join(resolved, name)):
+            try:
+                matches = [entry for entry in os.listdir(resolved) if entry.lower() == name.lower()]
+            except OSError:
+                return path
+            if len(matches) != 1:
+                return path
+            name = matches[0]
+        resolved = os.path.join(resolved, name)
+    return resolved
+
 def nonzero(s):
     return len(s) > 0 and s != "0"
 
@@ -916,6 +933,45 @@ class CompatData:
                     if tracked_name not in prev_tracked_files:
                         tracked_files.write(tracked_name + "\n")
 
+    def copy_steam_client_files(self, steamdir, steam_dir, tracked_files):
+        if steamdir:
+            for src, dst in (("steamclient.dll", "steamclient.dll"),
+                             ("steamclient64.dll", "steamclient64.dll"),
+                             ("GameOverlayRenderer64.dll", "GameOverlayRenderer64.dll"),
+                             ("SteamService.exe", "steam.exe"),
+                             ("Steam.dll", "Steam.dll")):
+                source = os.path.join(steamdir, "legacycompat", src)
+                if os.path.isfile(source):
+                    try_copy(source, steam_dir + dst, prefix=self.prefix_dir, track_file=tracked_files, link_debug=True)
+
+        for name in ("steamclient64.dll", "GameOverlayRenderer.dll", "GameOverlayRenderer64.dll"):
+            source = g_proton.path(name)
+            if os.path.isfile(source):
+                try_copy(source, steam_dir + name, prefix=self.prefix_dir, track_file=tracked_files, link_debug=True)
+
+    def setup_steam_appcache(self, path, steamdir, old_prefix_info):
+        host_cache = steamdir + "/appcache" if steamdir else None
+        wanted = None if g_session.native_steam else host_cache
+
+        if os.path.islink(path):
+            target = os.readlink(path)
+            if target == wanted:
+                return
+            # Older launchers linked an empty host path to /appcache. Line four
+            # of config_info records the host path used on the previous launch.
+            previous = old_prefix_info.split("\n", 4)
+            old_cache = previous[3] + "/appcache" if len(previous) > 3 else None
+            if target not in ("/appcache", host_cache, old_cache):
+                return
+            os.unlink(path)
+        elif os.path.lexists(path):
+            return
+
+        if wanted:
+            os.symlink(wanted, path)
+        elif g_session.native_steam:
+            os.makedirs(path, exist_ok=True)
+
     def create_symlink(self, lname, fname):
         if file_exists(lname, follow_symlinks=False):
             if os.path.islink(lname):
@@ -1017,7 +1073,7 @@ class CompatData:
                 os.symlink("/", self.prefix_dir + "/dosdevices/z:")
 
             # collect configuration info
-            steamdir = os.environ["STEAM_COMPAT_CLIENT_INSTALL_PATH"]
+            steamdir = os.environ.get("STEAM_COMPAT_CLIENT_INSTALL_PATH", "")
 
             use_wined3d = "wined3d" in g_session.compat_config
             use_dxvk_dxgi = not use_wined3d and \
@@ -1094,6 +1150,15 @@ class CompatData:
             except IOError:
                 old_prefix_info = ""
 
+            steam_dir = "drive_c/Program Files (x86)/Steam/"
+            makedirs(self.prefix_dir + steam_dir)
+            try:
+                self.setup_steam_appcache(self.prefix_dir + steam_dir + "appcache", steamdir, old_prefix_info)
+            except OSError as error:
+                if g_session.native_steam:
+                    raise
+                log("Could not link the Steam app cache: " + str(error))
+
             if old_ver != CURRENT_PREFIX_VERSION or old_prefix_info != prefix_info:
                 # update builtin dll symlinks or copies
                 self.update_builtin_libs(builtin_dll_copy)
@@ -1108,33 +1173,11 @@ class CompatData:
             self.create_fonts_symlinks()
 
             with open(self.tracked_files_file, "a") as tracked_files:
-                #copy steam files into place
-                steam_dir = "drive_c/Program Files (x86)/Steam/"
-                makedirs(self.prefix_dir + steam_dir)
-                filestocopy = [("steamclient.dll", "steamclient.dll"),
-                               ("steamclient64.dll", "steamclient64.dll"),
-                               ("GameOverlayRenderer64.dll", "GameOverlayRenderer64.dll"),
-                               ("SteamService.exe", "steam.exe"),
-                               ("Steam.dll", "Steam.dll")]
-                for (src,tgt) in filestocopy:
-                    srcfile = steamdir + '/legacycompat/' + src
-                    if os.path.isfile(srcfile):
-                        try_copy(srcfile, steam_dir + tgt, prefix=self.prefix_dir, track_file=tracked_files, link_debug=True)
-
-                filestocopy = [("steamclient64.dll", "steamclient64.dll"),
-                               ("GameOverlayRenderer.dll", "GameOverlayRenderer.dll"),
-                               ("GameOverlayRenderer64.dll", "GameOverlayRenderer64.dll")]
-                for (src,tgt) in filestocopy:
-                    srcfile = g_proton.path(src)
-                    if os.path.isfile(srcfile):
-                        try_copy(srcfile, steam_dir + tgt, prefix=self.prefix_dir, track_file=tracked_files, link_debug=True)
-
-                try:
-                    self.create_symlink(self.prefix_dir + steam_dir + 'appcache', steamdir + '/appcache')
-                except: pass
+                if not g_session.native_steam:
+                    self.copy_steam_client_files(steamdir, steam_dir, tracked_files)
 
                 # CW Bug 19152. IL-2 Sturmovik: Cliffs of Dover Blitz Edition needs user's localconfig.vdf
-                if os.environ.get("SteamGameId", 0) == "754530":
+                if not g_session.native_steam and steamdir and os.environ.get("SteamGameId") == "754530":
                     srcdir = os.path.join(steamdir, 'userdata')
                     dstdir = os.path.join(self.prefix_dir, steam_dir, 'userdata')
                     # figuring out the current user is hard, so copy the config for all users
@@ -1678,13 +1721,6 @@ class Session:
                 else:
                     self.compat_config.add(cur)
 
-        # PROTON_NATIVE_STEAM keeps the builtin steam wrapper from hijacking a real
-        # steam.exe, which would forward to native steam and exit.
-        if os.environ.get("PROTON_NATIVE_STEAM", "0") == "1":
-            self.dlloverrides.pop("steam.exe", None)
-            self.env["PROTON_DISABLE_LSTEAMCLIENT"] = "1"
-            self.env["PROTON_WAYLAND_STEAM_OVERLAY"] = "0"
-
         #turn forcelgadd on by default unless it is disabled in compat config
         if "noforcelgadd" not in self.compat_config:
             self.compat_config.add("forcelgadd")
@@ -1712,6 +1748,10 @@ class Session:
                 ]:
             self.env["WINE_DISABLE_GAMESCOPE_MAX_SIZE_HACK"] = "1"
 
+
+    @property
+    def native_steam(self):
+        return self.env.get("PROTON_NATIVE_STEAM") == "1"
 
     def setup_wayland_steam_overlay(self):
         """Enable the native Steam overlay on winewayland.
@@ -1957,6 +1997,10 @@ class Session:
         if "WINE_DLDSR_PATH" not in self.env and os.path.isdir(dldsr_dir):
             self.env["WINE_DLDSR_PATH"] = dldsr_dir
 
+        if self.native_steam:
+            self.dlloverrides.pop("steam.exe", None)
+            self.env["PROTON_DISABLE_LSTEAMCLIENT"] = "1"
+
         if "PROTON_LOG" in self.env and nonzero(self.env["PROTON_LOG"]):
             self.env.setdefault("WINEDEBUG", "+timestamp,+pid,+tid,+seh,+unwind,+threadname,+debugstr,+loaddll,+mscoree")
             self.env.setdefault("DXVK_LOG_LEVEL", "info")
@@ -2045,7 +2089,6 @@ class Session:
         self.check_environment("PROTON_NO_WM_DECORATION", "nowmdecoration")
         self.env.setdefault("PROTON_ENABLE_WAYLAND", "1")
         self.check_environment("PROTON_ENABLE_WAYLAND", "wayland")
-        self.check_environment("PROTON_USE_WAYLAND", "wayland")
         self.check_environment("PROTON_PREFER_SDL", "sdlinput")
         self.check_environment("PROTON_USE_SDL", "sdlinput")
         self.check_environment("PROTON_USE_PIPEWIRE", "pipewire")
@@ -2316,6 +2359,10 @@ class Session:
         if "__GLVND_DISALLOW_PATCHING" not in self.env:
             self.env["__GLVND_DISALLOW_PATCHING"] = "1"
 
+        disable_steam_overlay = self.env.get("PROTON_WAYLAND_STEAM_OVERLAY") == "0"
+        if self.native_steam:
+            self.env["PROTON_WAYLAND_STEAM_OVERLAY"] = "0"
+
         if "wayland" in self.compat_config and "WAYLAND_DISPLAY" in self.env:
             steam_game_id = self.env.get("SteamGameId") or self.env.get("SteamAppId")
             # Override saved graphics-driver preferences without changing the prefix.
@@ -2329,8 +2376,15 @@ class Session:
                 self.setup_wayland_steam_overlay()
             else:
                 if self.env.get("PROTON_WAYLAND_STEAM_OVERLAY") == "0":
-                    # Explicit opt-out disables Steam itself, not just our bridge.
-                    self.env["DISABLE_VK_LAYER_VALVE_steam_overlay_1"] = "1"
+                    if disable_steam_overlay:
+                        self.env["DISABLE_VK_LAYER_VALVE_steam_overlay_1"] = "1"
+                    else:
+                        # Windows Steam's layer uses the same disable variable as the host.
+                        filters = list(filter(None, self.env.get("VK_LOADER_LAYERS_DISABLE", "").split(",")))
+                        for name in vulkan_layers.STEAM_LAYERS.values():
+                            if name not in filters:
+                                filters.append(name)
+                        self.env["VK_LOADER_LAYERS_DISABLE"] = ",".join(filters)
                     preloads = self.env.get("LD_PRELOAD", "").replace(":", " ").split()
                     remaining = [path for path in preloads
                                  if os.path.basename(path) != "gameoverlayrenderer.so"]
@@ -2339,7 +2393,7 @@ class Session:
                             self.env["LD_PRELOAD"] = ":".join(remaining)
                         else:
                             self.env.pop("LD_PRELOAD", None)
-                    log("Steam overlay disabled for this launch")
+                    log("Linux Steam overlay disabled for this launch")
                 self.env["PROTON_WAYLAND_STEAM_OVERLAY"] = "0"
             # This is required for OpenGL to work on winewayland
             self.env["WINE_USE_EGL"] = "1"
@@ -2537,8 +2591,21 @@ class Session:
         else:
             remote_debug_proc = None
 
+        command = sys.argv[2:]
+
+        # The helper would replace the Windows client's library list with the host's.
+        if self.native_steam:
+            # Wine's loader expects the on-disk spelling of an absolute Unix path.
+            if command:
+                command[0] = resolve_path_case(command[0])
+            if g_proton.host_pe_arch == "x86_64-windows":
+                # Avoid relaunching the client through the 32-bit start.exe.
+                self.env["WINELOADERNOEXEC"] = "1"
+                argv = [g_proton.lib_dir + "/wine/x86_64-unix/wine-preloader", g_proton.lib_dir + "/wine/x86_64-unix/wine"]
+            else:
+                argv = [g_proton.wine_bin]
         # CoD: Black Ops 3 workaround
-        if os.environ.get("SteamGameId", 0) in [
+        elif os.environ.get("SteamGameId", 0) in [
                     "311210",   # CoD: Black Ops 3
                     "1985810",  # CoD: Black Ops Cold War
                     "1549250",  # Undecember
@@ -2571,7 +2638,7 @@ class Session:
             else:
                 argv = [g_proton.wine_bin, "c:\\windows\\system32\\steam.exe"]
 
-        rc = self.run_proc(adverb + argv + sys.argv[2:] + self.cmdlineappend)
+        rc = self.run_proc(adverb + argv + command + self.cmdlineappend)
 
         if remote_debug_proc:
             remote_debug_proc.kill()
