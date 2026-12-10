@@ -7,4 +7,6 @@
 /vagrant_share/
 /build/
 /dldsr-assets/
+/*.exe
+/nvlddmkm.sys
 /AGENTS.md

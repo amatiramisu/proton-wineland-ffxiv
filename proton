@@ -1993,9 +1993,16 @@ class Session:
                 log("%s" % sys.exc_info()[1])
                 log("************************************************")
 
-        dldsr_dir = g_proton.dist_dir + "share/dldsr/621.14"
-        if "WINE_DLDSR_PATH" not in self.env and os.path.isdir(dldsr_dir):
-            self.env["WINE_DLDSR_PATH"] = dldsr_dir
+        dldsr_dir = g_proton.dist_dir + "share/dldsr"
+        if "WINE_DLDSR_PATH" not in self.env:
+            if os.path.isfile(os.path.join(dldsr_dir, "weights00.bin")):
+                self.env["WINE_DLDSR_PATH"] = dldsr_dir
+            elif os.path.isdir(dldsr_dir):
+                for entry in sorted(os.listdir(dldsr_dir)):
+                    candidate = os.path.join(dldsr_dir, entry)
+                    if os.path.isfile(os.path.join(candidate, "weights00.bin")):
+                        self.env["WINE_DLDSR_PATH"] = candidate
+                        break
 
         if self.native_steam:
             self.dlloverrides.pop("steam.exe", None)

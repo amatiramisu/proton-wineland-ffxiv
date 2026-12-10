@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: amatiramisu <261696294+amatiramisu@users.noreply.github.com>
 Date: Sat, 24 Oct 2026 13:02:31 +0200
-Subject: [PATCH 1/4] win32u, winewayland.drv: DSR desktop modes above the
- native resolution.
+Subject: [PATCH 1/4] win32u, winewayland.drv: DSR desktop modes above the native
+ resolution.
 
 Adds desktop modes at area factors of each monitor's native mode
 (NVIDIA's 1.20x to 4.00x by default, set with WINE_DSR_FACTORS). The
@@ -16,14 +16,15 @@ A process-local control interface selects the filter and smoothness during
 play. Setting changes retire the Vulkan swapchain through its normal
 rebuild path. Physical mode queries use Wine display data on every desktop.
 ---
- dlls/win32u/sysparams.c | 160
- dlls/win32u/vulkan.c | 1114
- dlls/win32u/win32u_private.h | 1
- include/wine/vulkan_driver.h | 2
- include/wine/dsr_control.h | 67
- include/Makefile.in | 1
- dlls/winewayland.drv/wayland_pointer.c | 8
- 7 files changed, 1331 insertions(+), 22 deletions(-)
+ dlls/win32u/sysparams.c                |  160 +++-
+ dlls/win32u/vulkan.c                   | 1141 +++++++++++++++++++++++-
+ dlls/win32u/win32u_private.h           |    1 +
+ dlls/winewayland.drv/wayland_pointer.c |    8 +
+ include/Makefile.in                    |    1 +
+ include/wine/dsr_control.h             |   67 ++
+ include/wine/vulkan_driver.h           |    2 +
+ 7 files changed, 1358 insertions(+), 22 deletions(-)
+ create mode 100644 include/wine/dsr_control.h
 
 diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
 index 7361471042b..20374c21b10 100644
@@ -297,7 +298,7 @@ index 7361471042b..20374c21b10 100644
      {
      case SPI_GETBEEP:
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index 6cc06857452..04f1b74de9e 100644
+index 6cc06857452..4c5af326abd 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -27,6 +27,8 @@
@@ -526,8 +527,8 @@ index 6cc06857452..04f1b74de9e 100644
      VkDescriptorSet descriptor_set, fsr_set;
 +    VkImageView dldsr_view;
 +    uint32_t dldsr_texture, dldsr_sampler, dldsr_surface;
-+};
-+
+ };
+ 
 +struct fs_hack_dldsr
 +{
 +    VkCuModuleNVX module;
@@ -549,8 +550,8 @@ index 6cc06857452..04f1b74de9e 100644
 +    uint32_t format_flag;
 +    uint64_t weights;
 +    uint32_t sampler, padding;
- };
- 
++};
++
 +C_ASSERT(sizeof(struct fs_hack_dldsr_params) == 40);
 +C_ASSERT(offsetof(struct fs_hack_dldsr_params, weights) == 24);
 +C_ASSERT(offsetof(struct fs_hack_dldsr_params, sampler) == 32);
@@ -624,10 +625,36 @@ index 6cc06857452..04f1b74de9e 100644
      generation = ReadAcquire( &swapchain->surface->client->presentation_generation );
      if (swapchain->presentation_generation != generation || ReadAcquire( &swapchain->cloak_invalidated )) return TRUE;
  
-@@ -1407,6 +1666,99 @@ static void enable_managed_device_extensions( struct vulkan_physical_device *phy
+@@ -1407,6 +1666,126 @@ static void enable_managed_device_extensions( struct vulkan_physical_device *phy
      }
  }
  
++static BOOL fs_hack_dldsr_has_file( const char *directory, const char *name )
++{
++    size_t path_size = strlen( directory ) + strlen( name ) + 2;
++    struct stat st;
++    char *path;
++    BOOL ok;
++
++    if (!(path = malloc( path_size ))) return FALSE;
++    snprintf( path, path_size, "%s/%s", directory, name );
++    ok = !stat( path, &st ) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 1024 * 1024;
++    free( path );
++    return ok;
++}
++
++static BOOL fs_hack_dldsr_has_assets( const char *directory, unsigned int sm )
++{
++    char name[40];
++
++    if (!fs_hack_dldsr_has_file( directory, "weights00.bin" ) ||
++        !fs_hack_dldsr_has_file( directory, "weights01.bin" )) return FALSE;
++    snprintf( name, sizeof(name), "sm%u/prog00-vk.cubin", sm );
++    if (!fs_hack_dldsr_has_file( directory, name )) return FALSE;
++    snprintf( name, sizeof(name), "sm%u/prog01-vk.cubin", sm );
++    return fs_hack_dldsr_has_file( directory, name );
++}
++
 +/* The asset directory opts this device into DL-DSR. Keep the ordinary DSR path
 + * available when any optional host capability is missing. The NVX importer
 + * validates the cubin's SM target before a function can be launched. */
@@ -700,6 +727,7 @@ index 6cc06857452..04f1b74de9e 100644
 +    /* Ada executes Ampere's SM86 binary (same major, later minor). */
 +    if (sm == 89) sm = 86;
 +    if (sm != 75 && sm != 86 && sm != 120 && sm != 121) return;
++    if (!fs_hack_dldsr_has_assets( path, sm )) return;
 +
 +    v12 = (void *)find_next_struct( info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES );
 +    bda = (void *)find_next_struct( info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES );
@@ -724,7 +752,7 @@ index 6cc06857452..04f1b74de9e 100644
  static VkResult convert_device_create_info( struct vulkan_physical_device *physical_device, VkDeviceCreateInfo *info,
                                              struct mempool *pool, struct vulkan_device *device )
  {
-@@ -1467,6 +1819,8 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
+@@ -1467,6 +1846,8 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
  
      enable_managed_device_extensions( physical_device, &device->extensions );
  
@@ -733,7 +761,7 @@ index 6cc06857452..04f1b74de9e 100644
      if (!(extensions = mem_alloc( pool, sizeof(device->extensions) * 8 * sizeof(*extensions) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
  #define USE_VK_EXT(x) if (device->extensions.has_ ## x) extensions[count++] = #x;
      ALL_VK_DEVICE_EXTS
-@@ -2369,6 +2723,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
+@@ -2369,6 +2750,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
          free( surface );
          return VK_ERROR_OUT_OF_HOST_MEMORY;
      }
@@ -741,7 +769,7 @@ index 6cc06857452..04f1b74de9e 100644
      list_add_tail( &surface->host_surfaces, &surface->active_host->entry );
      add_window_client_surface( surface->hwnd, surface->client );
  
-@@ -2404,6 +2759,7 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
+@@ -2404,6 +2786,7 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
      client_surface_release( surface->client );
  
      instance->p_remove_object( instance, &surface->obj.obj );
@@ -749,7 +777,7 @@ index 6cc06857452..04f1b74de9e 100644
  
      pthread_mutex_destroy( &surface->fullscreen_lock );
      pthread_mutex_destroy( &surface->host_lock );
-@@ -3039,6 +3395,366 @@ out:
+@@ -3039,6 +3422,366 @@ out:
      return res;
  }
  
@@ -1116,7 +1144,7 @@ index 6cc06857452..04f1b74de9e 100644
  static VkResult create_descriptor_set( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
  {
      VkDescriptorImageInfo userDescriptorImageInfo = {0}, realDescriptorImageInfo = {0};
-@@ -3162,6 +3878,215 @@ static BOOL fs_hack_format_supports( struct vulkan_physical_device *physical_dev
+@@ -3162,6 +3905,214 @@ static BOOL fs_hack_format_supports( struct vulkan_physical_device *physical_dev
      return (props.optimalTilingFeatures & features) == features;
  }
  
@@ -1135,9 +1163,8 @@ index 6cc06857452..04f1b74de9e 100644
 +    return FALSE;
 +}
 +
-+/* The extractor authenticates the driver payloads before adapting their
-+ * texture-handle ABI. A zero requested size accepts a bounded cubin; weights
-+ * have an exact size shared by every architecture. */
++/* The extractor validates the driver payloads before adapting their
++ * texture-handle ABI. A zero requested size accepts a bounded file up to 1 MiB. */
 +static void *fs_hack_dldsr_read( const char *directory, const char *name, size_t *size )
 +{
 +    size_t path_size = strlen( directory ) + strlen( name ) + 2, done = 0;
@@ -1190,7 +1217,7 @@ index 6cc06857452..04f1b74de9e 100644
 +    struct vulkan_physical_device *physical_device = device->physical_device;
 +    struct fs_hack_dldsr *dl = &swapchain->dldsr;
 +    const char *directory = getenv( "WINE_DLDSR_PATH" );
-+    size_t cubin_size = 0, weights_size = dl->model ? 20032 : 10784;
++    size_t cubin_size = 0, weights_size = 0;
 +    char cubin_name[40];
 +    uint32_t elf_flags;
 +    VkCuModuleTexturingModeCreateInfoNVX texturing = {VK_STRUCTURE_TYPE_CU_MODULE_TEXTURING_MODE_CREATE_INFO_NVX};
@@ -1332,7 +1359,7 @@ index 6cc06857452..04f1b74de9e 100644
  static VkResult init_compute_state( struct vulkan_device *device, struct swapchain *swapchain )
  {
      VkResult res;
-@@ -3179,6 +4104,12 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
+@@ -3179,6 +4130,12 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
      uint32_t i;
      uint32_t fsr_memory_type = -1;
  
@@ -1345,7 +1372,7 @@ index 6cc06857452..04f1b74de9e 100644
      samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
      samplerInfo.magFilter = samplerInfo.minFilter =
          (swapchain->upscaler.is_fsr ||
-@@ -3193,10 +4124,11 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
+@@ -3193,10 +4150,11 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
      samplerInfo.anisotropyEnable = VK_FALSE;
      samplerInfo.maxAnisotropy = 1;
      samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
@@ -1359,7 +1386,7 @@ index 6cc06857452..04f1b74de9e 100644
      samplerInfo.mipLodBias = 0.0f;
      samplerInfo.minLod = 0.0f;
      samplerInfo.maxLod = 0.0f;
-@@ -3253,7 +4185,10 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
+@@ -3253,7 +4211,10 @@ static VkResult init_compute_state( struct vulkan_device *device, struct swapcha
          goto fail;
      }
  
@@ -1371,7 +1398,7 @@ index 6cc06857452..04f1b74de9e 100644
          res = create_pipeline( device, swapchain, blit_comp_spv, sizeof(blit_comp_spv),
                                 4 * sizeof(float), &swapchain->blit_pipeline );
      else
-@@ -3452,6 +4387,7 @@ fail:
+@@ -3452,6 +4413,7 @@ fail:
  static void destroy_fs_hack_image( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
  {
      device->p_vkDestroyImageView( device->host.device, hack->user_view, NULL );
@@ -1379,7 +1406,7 @@ index 6cc06857452..04f1b74de9e 100644
      device->p_vkDestroyImageView(device->host.device, hack->swapchain_view, NULL);
      device->p_vkDestroyImageView(device->host.device, hack->fsr_view, NULL);
      device->p_vkDestroyImage( device->host.device, hack->user_image, NULL );
-@@ -3486,10 +4422,15 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3486,10 +4448,15 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
          return res;
      }
  
@@ -1396,7 +1423,7 @@ index 6cc06857452..04f1b74de9e 100644
  
      if ((res = device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &count, real_images )))
      {
-@@ -3503,6 +4444,9 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3503,6 +4470,9 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
          struct fs_hack_image *hack = &swapchain->fs_hack_images[i];
  
          hack->swapchain_image = real_images[i];
@@ -1406,7 +1433,7 @@ index 6cc06857452..04f1b74de9e 100644
  
          semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
          if ((res = device->p_vkCreateSemaphore( device->host.device, &semaphoreInfo, NULL, &hack->blit_finished )))
-@@ -3529,7 +4473,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3529,7 +4499,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
  
          if (createinfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
              imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -1415,7 +1442,7 @@ index 6cc06857452..04f1b74de9e 100644
              imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
  
          if ((res = device->p_vkCreateImage( device->host.device, &imageInfo, NULL, &hack->user_image )))
-@@ -3544,8 +4488,6 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3544,8 +4514,6 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
          if (offs) userMemTotal += userMemReq.alignment - offs;
  
          userMemTotal += userMemReq.size;
@@ -1424,7 +1451,7 @@ index 6cc06857452..04f1b74de9e 100644
      }
  
      /* allocate backing memory */
-@@ -3622,10 +4564,8 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
+@@ -3622,10 +4590,8 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
      return VK_SUCCESS;
  
  fail:
@@ -1436,7 +1463,7 @@ index 6cc06857452..04f1b74de9e 100644
      return res;
  }
  
-@@ -3766,8 +4706,20 @@ static BOOL surface_get_fshack_config( struct surface *surface, const VkExtent2D
+@@ -3766,8 +4732,20 @@ static BOOL surface_get_fshack_config( struct surface *surface, const VkExtent2D
      return TRUE;
  }
  
@@ -1457,7 +1484,7 @@ index 6cc06857452..04f1b74de9e 100644
      return surface->client->funcs->is_presentation_scaled &&
             surface->client->funcs->is_presentation_scaled( surface->client );
  }
-@@ -5990,6 +6942,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+@@ -5990,6 +6968,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
          goto failed_locked;
      }
  
@@ -1466,7 +1493,7 @@ index 6cc06857452..04f1b74de9e 100644
      swapchain->fullscreen_policy = fullscreen_policy;
      swapchain->fullscreen_owner = fullscreen_owner;
      swapchain->color_space = create_info->imageColorSpace;
-@@ -6023,6 +6977,57 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+@@ -6023,6 +7003,58 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
              WARN( "FSR cannot compose an offset fullscreen destination, using the blit scaler\n" );
              swapchain->upscaler.is_fsr = FALSE;
          }
@@ -1502,7 +1529,8 @@ index 6cc06857452..04f1b74de9e 100644
 +                {
 +                    const char *path = getenv( "WINE_DLDSR_PATH" );
 +
-+                    if (!path || !*path) swapchain->dsr_reason = WINE_DSR_ASSETS;
++                    if (!path || !*path || !fs_hack_dldsr_has_file( path, "weights00.bin" ))
++                        swapchain->dsr_reason = WINE_DSR_ASSETS;
 +                    else if (!device->dldsr_enabled) swapchain->dsr_reason = WINE_DSR_DEVICE;
 +                    else if (!full_host || create_info->imageArrayLayers != 1 ||
 +                             (create_info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) ||
@@ -1524,7 +1552,7 @@ index 6cc06857452..04f1b74de9e 100644
          swapchain->upscaler.fsr.lite = lite;
          swapchain->upscaler.fsr.sharpness = sharpness;
          create_info_host.imageExtent = swapchain->host_extents;
-@@ -6250,6 +7255,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+@@ -6250,6 +7282,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
      }
  
      set_window_pixel_format( surface->hwnd, -1, TRUE );
@@ -1532,7 +1560,7 @@ index 6cc06857452..04f1b74de9e 100644
  
      *ret = swapchain->obj.client.swapchain;
      return VK_SUCCESS;
-@@ -6295,19 +7301,20 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
+@@ -6295,19 +7328,20 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
  
      if (swapchain->fshack.enabled && !swapchain->managed)
      {
@@ -1555,7 +1583,7 @@ index 6cc06857452..04f1b74de9e 100644
          device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
          device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
          device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
-@@ -7021,6 +8028,72 @@ static void init_barrier(VkImageMemoryBarrier *barrier)
+@@ -7021,6 +8055,72 @@ static void init_barrier(VkImageMemoryBarrier *barrier)
      barrier->subresourceRange.layerCount = 1;
  }
  
@@ -1628,7 +1656,7 @@ index 6cc06857452..04f1b74de9e 100644
  static VkResult record_compute_cmd( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
  {
      struct fs_hack_color_constants color_constants;
-@@ -7058,7 +8131,14 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
+@@ -7058,7 +8158,14 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
      device->p_vkCmdPipelineBarrier( hack->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      0, 0, NULL, 0, NULL, 2, barriers );
  
@@ -1644,7 +1672,7 @@ index 6cc06857452..04f1b74de9e 100644
      {
          constants[0] = swapchain->fshack.dst.left;
          constants[1] = swapchain->fshack.dst.top;
-@@ -7776,7 +8856,8 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -7776,7 +8883,8 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
              replacement.cmd = VK_NULL_HANDLE;
              replacement.cmd_queue_idx = queue_idx;
              if ((res = create_hack_cmd( queue, swapchain, queue_idx, &replacement.cmd )) ||
@@ -1654,7 +1682,7 @@ index 6cc06857452..04f1b74de9e 100644
                                                     record_compute_cmd( device, swapchain, &replacement )))
              {
                  if (replacement.cmd)
-@@ -8159,6 +9240,11 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+@@ -8159,6 +9267,11 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
          }
      }
  
@@ -1795,3 +1823,6 @@ index be53c3d54cc..8c32ad7b5f1 100644
  };
  
  static inline void vulkan_queue_lock( struct vulkan_queue *queue )
+-- 
+2.56.1
+

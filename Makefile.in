@@ -2127,8 +2127,8 @@ $(DIST_COPY_TARGETS): | $(DST_DIR)
 all-dist: $(DIST_COPY_TARGETS)
 
 # Package local DL-DSR assets when present. Source builds can omit them.
-DLDSR_ASSETS ?= $(wildcard $(SRC)/dldsr-assets/621.14)
-DLDSR_DIST_DIR := $(DST_DIR)/share/dldsr/621.14
+DLDSR_ASSETS ?= $(if $(wildcard $(SRC)/dldsr-assets/weights00.bin),$(SRC)/dldsr-assets)
+DLDSR_DIST_DIR := $(DST_DIR)/share/dldsr
 
 .PHONY: dldsr-assets
 dldsr-assets: | $(DST_DIR)
@@ -2168,7 +2168,7 @@ redist: all
 	mkdir -p $(REDIST_DIR)
 	rsync --delete -arx $(DST_BASE)/ $(REDIST_DIR)
 	mv $(REDIST_DIR) $(BUILD_NAME)
-	XZ_OPT="-9 -T$(J)" tar -cvJf $(BUILD_NAME).tar.xz $(BUILD_NAME)
+	XZ_OPT="-6 -T$(J)" tar -cvJf $(BUILD_NAME).tar.xz $(BUILD_NAME)
 	sha512sum $(BUILD_NAME).tar.xz > $(BUILD_NAME).sha512sum
 	@echo "Proton build available at $(BUILD_NAME).tar.xz"
 
